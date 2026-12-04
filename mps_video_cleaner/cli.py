@@ -176,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.keep_remote and r.output_cos_uri:
                 print(f"       云端COS输出={r.output_cos_uri}")
+            if r.preserved_cos_objects:
+                print(f"       保留的COS对象={', '.join(r.preserved_cos_objects)}")
         else:
             failed += 1
             print(
@@ -184,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"已清理临时COS对象={r.cleaned_remote}\n"
                 f"       错误={r.error}"
             )
+            if r.preserved_cos_objects:
+                print(f"       保留的COS对象={', '.join(r.preserved_cos_objects)}")
 
     if report_path:
         print(f"\nJSON 报告已写入: {report_path}")
