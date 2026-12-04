@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlparse
 
 from .mps_client import (
     CosObjectRef,
-    MpsTaskTimeoutError,
+    MpsTaskInProgressError,
     TencentMpsClient,
     is_http_url,
     sanitize_text_urls,
@@ -199,6 +199,9 @@ def process_single_video(
     temp_cos_objects: list[CosObjectRef] = []
     protected_source_ident: tuple[str, str] | None = None
     preserved_cos_objects: list[str] = []
+    uploaded_source_obj: CosObjectRef | None = None
+    last_intermediate_obj: CosObjectRef | None = None
+    active_cloud_input: CosObjectRef | None = None
     cleaned_remote = False
     cleaned_cos_objects: list[str] = []
     failed_cleanup_cos_objects: list[str] = []
@@ -218,11 +221,13 @@ def process_single_video(
         ]
 
     def _track_temp_obj(obj: CosObjectRef | None) -> None:
+        nonlocal last_intermediate_obj
         if obj is None or not obj.bucket or not obj.key:
             return
         ident = (obj.bucket, obj.key)
         if protected_source_ident is not None and ident == protected_source_ident:
             return
+        last_intermediate_obj = obj
         if not client.is_run_owned_cos_object(obj, run_id=run_id):
             _record_preserved(obj)
             return
@@ -230,24 +235,32 @@ def process_single_video(
             temp_cos_objects.append(obj)
 
     def _on_task_submitted(stage: str, submitted_id: str) -> None:
-        nonlocal task_id, erase_task_id, transcode_task_id, schedule_task_id
+        nonlocal task_id, erase_task_id, transcode_task_id, schedule_task_id, active_cloud_input
         if stage == "erase":
             erase_task_id = submitted_id
             task_id = submitted_id
+            active_cloud_input = uploaded_source_obj
         elif stage == "transcode":
             transcode_task_id = submitted_id
             task_id = (
                 f"{erase_task_id}+{submitted_id}" if erase_task_id else submitted_id
             )
+            active_cloud_input = last_intermediate_obj
         elif stage == "schedule":
             schedule_task_id = submitted_id
             task_id = submitted_id
+            active_cloud_input = uploaded_source_obj
+
+    def _on_task_terminated(_stage: str, _terminated_id: str) -> None:
+        nonlocal active_cloud_input
+        active_cloud_input = None
 
     try:
         source_ref = client.prepare_input(source, run_id=run_id)
         if source_ref.cos_object is not None:
             source_cos_uri = source_ref.cos_object.uri
             if source_ref.uploaded_by_cleaner:
+                uploaded_source_obj = source_ref.cos_object
                 _track_temp_obj(source_ref.cos_object)
             else:
                 # Pre-existing user COS object must never be deleted
@@ -261,7 +274,10 @@ def process_single_video(
             run_id=run_id,
             on_intermediate_object=_track_temp_obj,
             on_task_submitted=_on_task_submitted,
+            on_task_terminated=_on_task_terminated,
+            on_preserved_object=_record_preserved,
         )
+        active_cloud_input = None
         task_id = exec_result.task_id
         erase_task_id = exec_result.erase_task_id or erase_task_id
         transcode_task_id = exec_result.transcode_task_id or transcode_task_id
@@ -294,17 +310,25 @@ def process_single_video(
         else:
             # Only enqueue the final COS output for deletion AFTER local download succeeded
             _track_temp_obj(exec_result.output_object)
-    except MpsTaskTimeoutError as exc:
-        if exc.active_input_object is not None:
-            _untrack_temp_obj(exc.active_input_object)
-            _record_preserved(exc.active_input_object)
+    except MpsTaskInProgressError as exc:
+        in_progress_input = exc.active_input_object or active_cloud_input
+        if in_progress_input is not None:
+            _untrack_temp_obj(in_progress_input)
+            _record_preserved(in_progress_input)
             error_message = sanitize_text_urls(
-                f"{exc}；云端任务可能仍在执行，已保留任务输入 COS 对象: {exc.active_input_object.uri}"
+                f"{exc}；已保留活动任务输入 COS 对象: {in_progress_input.uri}"
             )
         else:
             error_message = sanitize_text_urls(str(exc))
     except Exception as exc:
-        error_message = sanitize_text_urls(str(exc))
+        if active_cloud_input is not None:
+            _untrack_temp_obj(active_cloud_input)
+            _record_preserved(active_cloud_input)
+            error_message = sanitize_text_urls(
+                f"{exc}；云端任务可能仍在执行，已保留活动任务输入 COS 对象: {active_cloud_input.uri}"
+            )
+        else:
+            error_message = sanitize_text_urls(str(exc))
     finally:
         if cleanup_remote and temp_cos_objects:
             try:

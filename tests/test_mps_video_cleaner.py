@@ -761,7 +761,7 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
             client = TencentMpsClient(_make_config(container="mp4"))
             client._cos_clients["ap-guangzhou"] = fake_cos
 
-            def fake_pipeline(src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+            def fake_pipeline(src_ref, *, run_id=None, **_kwargs):
                 rid = run_id or "r"
                 out_obj = CosObjectRef(
                     "demo-bucket-1250000000",
@@ -789,7 +789,7 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
         client = TencentMpsClient(_make_config(schedule_id=123))
         client._cos_clients["ap-guangzhou"] = fake_cos
 
-        def fake_pipeline(_src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+        def fake_pipeline(_src_ref, *, run_id=None, **_kwargs):
             rid = run_id or "r"
             return ExecutionResult(
                 task_id="sched-1",
@@ -824,7 +824,7 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
 
         captured_uris: dict[str, str] = {}
 
-        def fake_pipeline(_src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+        def fake_pipeline(_src_ref, *, run_id=None, on_intermediate_object=None, **_kwargs):
             rid = run_id or "r"
             inter = CosObjectRef(
                 "demo-bucket-1250000000",
@@ -880,7 +880,9 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
 
         captured: dict[str, str] = {}
 
-        def timeout_in_step2(src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+        def timeout_in_step2(
+            src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None, **_kwargs
+        ):
             rid = run_id or "r"
             if on_task_submitted is not None:
                 on_task_submitted("erase", "task-erase-99")
@@ -923,6 +925,362 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
         self.assertEqual(len(deleted_uris), 1)
         self.assertEqual(deleted_uris[0], report.source_cos_uri)
 
+    def test_describe_task_detail_error_in_erase_preserves_uploaded_source(self) -> None:
+        """PR #2 Audit P1: DescribeTaskDetail network/rate-limit failure after erase submit keeps uploaded source."""
+
+        def fail_query(_payload: dict[str, Any]) -> dict[str, Any]:
+            raise RuntimeError("RequestLimitExceeded")
+
+        fake_mps = FakeMpsClient(
+            {
+                "ProcessMedia": [{"TaskId": "task-erase-netfail"}],
+                "DescribeTaskDetail": fail_query,
+            }
+        )
+        fake_cos = FakeCosClient()
+        client = TencentMpsClient(_make_config())
+        client._mps_client = fake_mps
+        client._cos_clients["ap-guangzhou"] = fake_cos
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "clip.mp4"
+            src.write_bytes(b"video")
+            report = process_single_video(
+                client,
+                str(src),
+                Path(tmp) / "out.mp4",
+                cleanup_remote=True,
+            )
+
+        self.assertEqual(report.status, "failed")
+        self.assertEqual(report.erase_task_id, "task-erase-netfail")
+        self.assertEqual(report.task_id, "task-erase-netfail")
+        self.assertEqual(fake_cos.deletes, [])
+        self.assertIn(report.source_cos_uri, report.preserved_cos_objects)
+        self.assertFalse(report.cleaned_remote)
+
+    def test_describe_task_detail_error_in_transcode_preserves_erased_input(self) -> None:
+        """PR #2 Audit P1: DescribeTaskDetail error during transcode preserves Step 1's erased video input."""
+        query_count = {"n": 0}
+
+        def query_handler(_payload: dict[str, Any]) -> dict[str, Any]:
+            query_count["n"] += 1
+            if query_count["n"] == 1:
+                return {
+                    "Status": "FINISH",
+                    "TaskType": "WorkflowTask",
+                    "WorkflowTask": {
+                        "ErrCode": 0,
+                        "SmartEraseTaskResult": {
+                            "Status": "SUCCESS",
+                            "ErrCodeExt": "",
+                            "Output": {
+                                "Path": "/mps_video_cleaner/runs/run_qfail123/erase/step1.mp4",
+                                "OutputStorage": {
+                                    "Type": "COS",
+                                    "CosOutputStorage": {
+                                        "Bucket": "demo-bucket-1250000000",
+                                        "Region": "ap-guangzhou",
+                                    },
+                                },
+                            },
+                        },
+                    },
+                }
+            raise ConnectionError("network reset during transcode poll")
+
+        fake_mps = FakeMpsClient(
+            {
+                "ProcessMedia": [
+                    {"TaskId": "task-erase-ok"},
+                    {"TaskId": "task-trans-netfail"},
+                ],
+                "DescribeTaskDetail": query_handler,
+            }
+        )
+        fake_cos = FakeCosClient()
+        client = TencentMpsClient(_make_config())
+        client._mps_client = fake_mps
+        client._cos_clients["ap-guangzhou"] = fake_cos
+
+        with tempfile.TemporaryDirectory() as tmp, patch("mps_video_cleaner.pipeline.uuid.uuid4") as mock_uuid:
+            mock_uuid.return_value.hex = "run_qfail123"
+            src = Path(tmp) / "clip.mp4"
+            src.write_bytes(b"video")
+            report = process_single_video(
+                client,
+                str(src),
+                Path(tmp) / "out.mp4",
+                cleanup_remote=True,
+            )
+
+        erased_uri = "cos://demo-bucket-1250000000/mps_video_cleaner/runs/run_qfail123/erase/step1.mp4"
+        self.assertEqual(report.status, "failed")
+        self.assertEqual(report.erase_task_id, "task-erase-ok")
+        self.assertEqual(report.transcode_task_id, "task-trans-netfail")
+        self.assertEqual(report.task_id, "task-erase-ok+task-trans-netfail")
+        deleted_uris = [f"cos://{b}/{k}" for b, k in fake_cos.deletes]
+        self.assertNotIn(erased_uri, deleted_uris)
+        self.assertIn(erased_uri, report.preserved_cos_objects)
+        # Uploaded source from completed Step 1 was safely cleaned up
+        self.assertEqual(deleted_uris, [report.source_cos_uri])
+        self.assertFalse(report.cleaned_remote)
+
+    def test_mixed_storage_schedule_s3_then_cos_downloads_and_preserves_until_downloaded(self) -> None:
+        """PR #2 Audit P2: [Transcode(S3), Transcode(COS)] selects final COS deliverable and never deletes it before download."""
+
+        def build_detail(run_id: str) -> dict[str, Any]:
+            return {
+                "Status": "FINISH",
+                "TaskType": "ScheduleTask",
+                "ScheduleTask": {
+                    "ErrCode": 0,
+                    "ActivityResultSet": [
+                        {
+                            "ActivityType": "action-trans",
+                            "ActivityResItem": {
+                                "TranscodeTask": {
+                                    "Status": "SUCCESS",
+                                    "ErrCodeExt": "",
+                                    "Output": {
+                                        "Path": "/s3-copy/video.mp4",
+                                        "OutputStorage": {
+                                            "Type": "AWS-S3",
+                                            "S3OutputStorage": {
+                                                "S3Bucket": "my-s3-bucket",
+                                                "S3Region": "us-east-1",
+                                            },
+                                        },
+                                    },
+                                }
+                            },
+                        },
+                        {
+                            "ActivityType": "action-trans",
+                            "ActivityResItem": {
+                                "TranscodeTask": {
+                                    "Status": "SUCCESS",
+                                    "ErrCodeExt": "",
+                                    "Output": {
+                                        "Path": f"/mps_video_cleaner/runs/{run_id}/schedule/final_cos.mp4",
+                                        "OutputStorage": {
+                                            "Type": "COS",
+                                            "CosOutputStorage": {
+                                                "Bucket": "demo-bucket-1250000000",
+                                                "Region": "ap-guangzhou",
+                                            },
+                                        },
+                                    },
+                                }
+                            },
+                        },
+                    ],
+                },
+            }
+
+        # Case 1: Download succeeds -> final COS file is downloaded and then cleaned up
+        fake_mps_ok = FakeMpsClient(
+            {
+                "ProcessMedia": [{"TaskId": "task-mixed-ok"}],
+                "DescribeTaskDetail": [build_detail("mix_ok123456")],
+            }
+        )
+        fake_cos_ok = FakeCosClient()
+        client_ok = TencentMpsClient(_make_config(schedule_id=8888))
+        client_ok._mps_client = fake_mps_ok
+        client_ok._cos_clients["ap-guangzhou"] = fake_cos_ok
+
+        with tempfile.TemporaryDirectory() as tmp, patch("mps_video_cleaner.pipeline.uuid.uuid4") as mock_uuid:
+            mock_uuid.return_value.hex = "mix_ok123456"
+            report_ok = process_single_video(
+                client_ok,
+                "https://example.com/a.mp4",
+                Path(tmp) / "a_cleaned.mp4",
+                cleanup_remote=True,
+            )
+            self.assertEqual(report_ok.status, "success")
+            self.assertTrue(Path(report_ok.output_path or "").is_file())
+            self.assertEqual(len(fake_cos_ok.downloads), 1)
+            self.assertEqual(
+                [k for _b, k in fake_cos_ok.deletes],
+                ["mps_video_cleaner/runs/mix_ok123456/schedule/final_cos.mp4"],
+            )
+
+        # Case 2: Download fails -> final COS deliverable MUST NOT be deleted
+        fake_mps_dlfail = FakeMpsClient(
+            {
+                "ProcessMedia": [{"TaskId": "task-mixed-dlfail"}],
+                "DescribeTaskDetail": [build_detail("mix_dl123456")],
+            }
+        )
+        fake_cos_dlfail = FakeCosClient(fail_download_error=OSError("disk full"))
+        client_dlfail = TencentMpsClient(_make_config(schedule_id=8888))
+        client_dlfail._mps_client = fake_mps_dlfail
+        client_dlfail._cos_clients["ap-guangzhou"] = fake_cos_dlfail
+
+        with tempfile.TemporaryDirectory() as tmp, patch("mps_video_cleaner.pipeline.uuid.uuid4") as mock_uuid:
+            mock_uuid.return_value.hex = "mix_dl123456"
+            report_fail = process_single_video(
+                client_dlfail,
+                "https://example.com/a.mp4",
+                Path(tmp) / "a_cleaned.mp4",
+                cleanup_remote=True,
+            )
+            self.assertEqual(report_fail.status, "failed")
+            self.assertEqual(fake_cos_dlfail.deletes, [])
+            self.assertIn(
+                "cos://demo-bucket-1250000000/mps_video_cleaner/runs/mix_dl123456/schedule/final_cos.mp4",
+                report_fail.preserved_cos_objects,
+            )
+
+    def test_mixed_storage_schedule_cos_then_s3_preserves_cos_candidate(self) -> None:
+        """PR #2 Audit P2: [SmartErase(COS), Transcode(COS), Transcode(S3)] preserves COS transcode candidate while cleaning upstream erase."""
+        rid = "mix_amb12345"
+        fake_mps = FakeMpsClient(
+            {
+                "ProcessMedia": [{"TaskId": "task-mixed-amb"}],
+                "DescribeTaskDetail": [
+                    {
+                        "Status": "FINISH",
+                        "TaskType": "ScheduleTask",
+                        "ScheduleTask": {
+                            "ErrCode": 0,
+                            "ActivityResultSet": [
+                                {
+                                    "ActivityType": "action-SmartErase",
+                                    "ActivityResItem": {
+                                        "SmartEraseTask": {
+                                            "Status": "SUCCESS",
+                                            "ErrCodeExt": "",
+                                            "Output": {
+                                                "Path": f"/mps_video_cleaner/runs/{rid}/schedule/erased.mp4",
+                                            },
+                                        }
+                                    },
+                                },
+                                {
+                                    "ActivityType": "action-trans",
+                                    "ActivityResItem": {
+                                        "TranscodeTask": {
+                                            "Status": "SUCCESS",
+                                            "ErrCodeExt": "",
+                                            "Output": {
+                                                "Path": f"/mps_video_cleaner/runs/{rid}/schedule/cand_cos.mp4",
+                                            },
+                                        }
+                                    },
+                                },
+                                {
+                                    "ActivityType": "action-trans",
+                                    "ActivityResItem": {
+                                        "TranscodeTask": {
+                                            "Status": "SUCCESS",
+                                            "ErrCodeExt": "",
+                                            "Output": {
+                                                "Path": "/s3-dest/final.mp4",
+                                                "OutputStorage": {
+                                                    "Type": "AWS-S3",
+                                                    "S3OutputStorage": {
+                                                        "S3Bucket": "my-s3",
+                                                        "S3Region": "us-east-1",
+                                                    },
+                                                },
+                                            },
+                                        }
+                                    },
+                                },
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+        fake_cos = FakeCosClient()
+        client = TencentMpsClient(_make_config(schedule_id=8888))
+        client._mps_client = fake_mps
+        client._cos_clients["ap-guangzhou"] = fake_cos
+
+        with tempfile.TemporaryDirectory() as tmp, patch("mps_video_cleaner.pipeline.uuid.uuid4") as mock_uuid:
+            mock_uuid.return_value.hex = rid
+            report = process_single_video(
+                client,
+                "https://example.com/a.mp4",
+                Path(tmp) / "a_cleaned.mp4",
+                cleanup_remote=True,
+            )
+
+        cand_uri = f"cos://demo-bucket-1250000000/mps_video_cleaner/runs/{rid}/schedule/cand_cos.mp4"
+        erased_key = f"mps_video_cleaner/runs/{rid}/schedule/erased.mp4"
+        self.assertEqual(report.status, "failed")
+        self.assertIn("AWS-S3", report.error or "")
+        self.assertIn(cand_uri, report.preserved_cos_objects)
+        # Candidate COS deliverable must NOT be deleted; upstream SmartErase intermediate IS cleaned up
+        self.assertEqual([k for _b, k in fake_cos.deletes], [erased_key])
+
+    def test_schedule_top_level_errcode_still_cleans_upstream_artifacts(self) -> None:
+        """PR #2 Audit P2: non-zero ScheduleTask.ErrCode still tracks completed upstream COS outputs for cleanup."""
+        rid = "sched_err123"
+        fake_mps = FakeMpsClient(
+            {
+                "ProcessMedia": [{"TaskId": "task-sched-top-err"}],
+                "DescribeTaskDetail": [
+                    {
+                        "Status": "FINISH",
+                        "TaskType": "ScheduleTask",
+                        "ScheduleTask": {
+                            "ErrCode": 40001,
+                            "Message": "schedule execution aborted at downstream node",
+                            "ActivityResultSet": [
+                                {
+                                    "ActivityType": "action-SmartErase",
+                                    "ActivityResItem": {
+                                        "SmartEraseTask": {
+                                            "Status": "SUCCESS",
+                                            "ErrCodeExt": "",
+                                            "Output": {
+                                                "Path": f"/mps_video_cleaner/runs/{rid}/schedule/upstream_erased.mp4",
+                                                "OutputStorage": {
+                                                    "Type": "COS",
+                                                    "CosOutputStorage": {
+                                                        "Bucket": "demo-bucket-1250000000",
+                                                        "Region": "ap-guangzhou",
+                                                    },
+                                                },
+                                            },
+                                        }
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+        fake_cos = FakeCosClient()
+        client = TencentMpsClient(_make_config(schedule_id=8888))
+        client._mps_client = fake_mps
+        client._cos_clients["ap-guangzhou"] = fake_cos
+
+        with tempfile.TemporaryDirectory() as tmp, patch("mps_video_cleaner.pipeline.uuid.uuid4") as mock_uuid:
+            mock_uuid.return_value.hex = rid
+            report = process_single_video(
+                client,
+                "https://example.com/a.mp4",
+                Path(tmp) / "a_cleaned.mp4",
+                cleanup_remote=True,
+            )
+
+        erased_key = f"mps_video_cleaner/runs/{rid}/schedule/upstream_erased.mp4"
+        self.assertEqual(report.status, "failed")
+        self.assertIn("40001", report.error or "")
+        self.assertIn("schedule execution aborted at downstream node", report.error or "")
+        self.assertTrue(report.cleaned_remote)
+        self.assertEqual([k for _b, k in fake_cos.deletes], [erased_key])
+        self.assertEqual(
+            report.cleaned_cos_objects,
+            [f"cos://demo-bucket-1250000000/{erased_key}"],
+        )
+
     def test_signed_url_redacted_in_report_and_error(self) -> None:
         """Audit P2: signed URL query params are stripped in report JSON, errors, and CLI output."""
         signed_url = (
@@ -931,7 +1289,7 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
         )
         client = TencentMpsClient(_make_config())
 
-        def fail_with_url(_src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+        def fail_with_url(_src_ref, **_kwargs):
             raise MpsClientError(f"download source failed: {signed_url}")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -961,7 +1319,7 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
             "demo-bucket-1250000000", "ap-guangzhou", "user_originals/raw.mp4"
         )
 
-        def fake_pipeline(_src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+        def fake_pipeline(_src_ref, *, run_id=None, on_intermediate_object=None, **_kwargs):
             rid = run_id or "r"
             inter = CosObjectRef(
                 "demo-bucket-1250000000",
@@ -1008,7 +1366,7 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
 
         captured_erased_key: list[str] = []
 
-        def fail_on_step2(_src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+        def fail_on_step2(_src_ref, *, run_id=None, on_intermediate_object=None, **_kwargs):
             rid = run_id or "r"
             erased_obj = CosObjectRef(
                 "demo-bucket-1250000000",
@@ -1045,7 +1403,7 @@ class TestPipelineSafetyAndCleanup(unittest.TestCase):
 
         captured: dict[str, CosObjectRef] = {}
 
-        def fake_pipeline(_src_ref, *, run_id=None, on_intermediate_object=None, on_task_submitted=None):
+        def fake_pipeline(_src_ref, *, run_id=None, on_intermediate_object=None, **_kwargs):
             rid = run_id or "r"
             inter = CosObjectRef(
                 "demo-bucket-1250000000",

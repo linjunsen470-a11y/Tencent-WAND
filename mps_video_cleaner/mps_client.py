@@ -28,8 +28,8 @@ class MpsClientError(RuntimeError):
     """Raised when a Tencent Cloud MPS or COS API call fails."""
 
 
-class MpsTaskTimeoutError(MpsClientError):
-    """Raised when polling an MPS task times out while the cloud task may still be running."""
+class MpsTaskInProgressError(MpsClientError):
+    """Raised when a cloud MPS task was accepted but its terminal state could not be confirmed."""
 
     def __init__(
         self,
@@ -43,6 +43,19 @@ class MpsTaskTimeoutError(MpsClientError):
         self.task_id = task_id
         self.stage = stage
         self.active_input_object = active_input_object
+
+
+class MpsTaskTimeoutError(MpsTaskInProgressError):
+    """Raised when polling an MPS task times out while the cloud task may still be running."""
+
+
+@dataclass(frozen=True)
+class _ScheduleNodeOutput:
+    node_type: str
+    storage_type: str
+    cos_ref: "CosObjectRef | None"
+    out_path: str
+    is_direct_video: bool
 
 
 @dataclass(frozen=True)
@@ -646,15 +659,31 @@ class TencentMpsClient:
         *,
         stage: str = "task",
         active_input_object: CosObjectRef | None = None,
+        on_task_terminated: Callable[[str, str], None] | None = None,
     ) -> dict[str, Any]:
-        """Poll `DescribeTaskDetail` until the task reaches `FINISH`."""
+        """Poll `DescribeTaskDetail` until the task reaches a confirmed terminal state."""
         deadline = time.monotonic() + self.config.poll_timeout
         while time.monotonic() < deadline:
-            data = self._call_mps("DescribeTaskDetail", {"TaskId": task_id})
+            try:
+                data = self._call_mps("DescribeTaskDetail", {"TaskId": task_id})
+            except Exception as exc:
+                raise MpsTaskInProgressError(
+                    sanitize_text_urls(
+                        f"MPS 任务状态查询失败，云端任务可能仍在执行 (Stage={stage}, TaskId={task_id}): {exc}"
+                    ),
+                    task_id=task_id,
+                    stage=stage,
+                    active_input_object=active_input_object,
+                ) from exc
+
             status = str(data.get("Status") or "").upper()
             if status == "FINISH":
+                if on_task_terminated is not None:
+                    on_task_terminated(stage, task_id)
                 return data
             if status in {"FAILED", "FAIL", "ERROR", "CANCELED"}:
+                if on_task_terminated is not None:
+                    on_task_terminated(stage, task_id)
                 raise MpsClientError(
                     sanitize_text_urls(
                         f"MPS 任务异常终止 (TaskId={task_id}, Status={status}): {data}"
@@ -772,32 +801,25 @@ class TencentMpsClient:
         task_id: str,
         source_cos: CosObjectRef | None,
         on_failed_generated_object: Callable[[CosObjectRef], None] | None = None,
+        on_preserved_object: Callable[[CosObjectRef], None] | None = None,
     ) -> tuple[CosObjectRef, list[CosObjectRef]]:
         sched = detail.get("ScheduleTask") or {}
+        top_level_failure_message: str | None = None
         if sched.get("ErrCode") not in (0, None):
-            raise MpsClientError(
-                sanitize_text_urls(
-                    f"MPS 编排任务失败 (TaskId={task_id}, ErrCode={sched.get('ErrCode')}): "
-                    f"{sched.get('Message', '')}"
-                )
+            top_level_failure_message = sanitize_text_urls(
+                f"MPS 编排任务失败 (TaskId={task_id}, ErrCode={sched.get('ErrCode')}): "
+                f"{sched.get('Message', '')}"
             )
 
         activities = sched.get("ActivityResultSet") or []
-        if not activities:
-            raise MpsClientError(
-                sanitize_text_urls(
-                    f"MPS 编排任务完成但 ActivityResultSet 为空 (TaskId={task_id}): {detail}"
-                )
-            )
 
-        transcode_refs: list[CosObjectRef] = []
-        erase_refs: list[CosObjectRef] = []
+        transcode_outputs: list[_ScheduleNodeOutput] = []
+        erase_outputs: list[_ScheduleNodeOutput] = []
         all_generated: list[CosObjectRef] = []
-        non_cos_storage_types: list[str] = []
         node_failure_message: str | None = None
 
-        # Pass 1: Collect ALL generated COS artifacts across activities before propagating any failure,
-        # so successful upstream nodes can still be cleaned up when a downstream node fails.
+        # Pass 1: Collect ALL generated outputs across activities BEFORE propagating top-level
+        # or node-level failures so completed upstream artifacts can still be tracked for cleanup.
         for act in activities:
             if not isinstance(act, dict):
                 continue
@@ -805,9 +827,9 @@ class TencentMpsClient:
             if not isinstance(res_item, dict):
                 continue
 
-            for key_name, bucket_list in (
-                ("TranscodeTask", transcode_refs),
-                ("SmartEraseTask", erase_refs),
+            for key_name, output_list in (
+                ("TranscodeTask", transcode_outputs),
+                ("SmartEraseTask", erase_outputs),
             ):
                 sub = res_item.get(key_name)
                 if not isinstance(sub, dict):
@@ -826,12 +848,16 @@ class TencentMpsClient:
                     continue
 
                 output = sub.get("Output") or {}
-                out_path = output.get("Path") or output.get("ErasedVideoPath")
+                out_path = str(output.get("Path") or output.get("ErasedVideoPath") or "").strip()
+                if not out_path:
+                    continue
+
                 out_storage = output.get("OutputStorage")
-                if isinstance(out_storage, dict):
-                    st = str(out_storage.get("Type") or "").strip().upper()
-                    if st and st != "COS" and out_path:
-                        non_cos_storage_types.append(f"{key_name}:{st}")
+                storage_type = "COS"
+                if isinstance(out_storage, dict) and out_storage:
+                    raw_type = str(out_storage.get("Type") or "").strip().upper()
+                    if raw_type:
+                        storage_type = raw_type
 
                 ref = _extract_cos_output_ref(
                     out_path,
@@ -839,16 +865,24 @@ class TencentMpsClient:
                     default_bucket=self.config.cos_bucket,
                     default_region=self.config.cos_region,
                 )
-                if ref is not None:
-                    if source_cos is not None and (ref.bucket, ref.key) == (
-                        source_cos.bucket,
-                        source_cos.key,
-                    ):
-                        continue
-                    if ref not in all_generated:
-                        all_generated.append(ref)
-                    if _is_direct_video_path(ref.key):
-                        bucket_list.append(ref)
+                if ref is not None and source_cos is not None and (ref.bucket, ref.key) == (
+                    source_cos.bucket,
+                    source_cos.key,
+                ):
+                    continue
+
+                if ref is not None and ref not in all_generated:
+                    all_generated.append(ref)
+
+                output_list.append(
+                    _ScheduleNodeOutput(
+                        node_type=key_name,
+                        storage_type=storage_type,
+                        cos_ref=ref,
+                        out_path=out_path,
+                        is_direct_video=_is_direct_video_path(ref.key if ref is not None else out_path),
+                    )
+                )
 
             # Check any other failed activity nodes inside the schedule
             for node_key, node_val in res_item.items():
@@ -863,45 +897,81 @@ class TencentMpsClient:
                             f"Status={node_status}, ErrCodeExt={node_err}): {node_val.get('Message', '')}"
                         )
 
-        if node_failure_message is not None:
+        failure_message = top_level_failure_message or node_failure_message
+        if failure_message is not None:
             if on_failed_generated_object is not None:
                 for generated in all_generated:
                     on_failed_generated_object(generated)
-            raise MpsClientError(node_failure_message)
+            raise MpsClientError(failure_message)
 
-        if any(item.startswith("TranscodeTask:") for item in non_cos_storage_types):
-            if on_failed_generated_object is not None:
-                for generated in all_generated:
-                    on_failed_generated_object(generated)
+        if not activities:
             raise MpsClientError(
-                f"MPS 编排转码节点输出存储类型非 COS ({', '.join(non_cos_storage_types)})，"
-                f"无法通过 COS 下载 (TaskId={task_id})。"
+                sanitize_text_urls(
+                    f"MPS 编排任务完成但 ActivityResultSet 为空 (TaskId={task_id}): {detail}"
+                )
             )
 
-        # Prefer the final Transcode output when present, else the final SmartErase output
-        final_ref = (
-            transcode_refs[-1]
-            if transcode_refs
-            else (erase_refs[-1] if erase_refs else None)
-        )
-        if final_ref is None:
+        # Pass 2: Select the delivery node FIRST (final TranscodeTask if present, else final
+        # SmartEraseTask), then validate its storage type and format.
+        delivery_candidates = transcode_outputs if transcode_outputs else erase_outputs
+        if not delivery_candidates:
             if on_failed_generated_object is not None:
                 for generated in all_generated:
                     on_failed_generated_object(generated)
-            extra = (
-                f"（检测到非 COS 输出存储: {', '.join(non_cos_storage_types)}）"
-                if non_cos_storage_types
-                else ""
-            )
             raise MpsClientError(
                 f"MPS 编排任务已完成 (TaskId={task_id})，但未在 ActivityResultSet 中找到可确认的"
-                f" COS 单文件视频输出产物{extra}；为避免误将原片当作已处理成品，已中止下载。"
+                f" COS 单文件视频输出产物；为避免误将原片当作已处理成品，已中止下载。"
             )
 
-        intermediates = [
-            obj for obj in all_generated if (obj.bucket, obj.key) != (final_ref.bucket, final_ref.key)
-        ]
-        return final_ref, intermediates
+        delivery = delivery_candidates[-1]
+        if (
+            delivery.storage_type == "COS"
+            and delivery.cos_ref is not None
+            and delivery.is_direct_video
+        ):
+            final_ref = delivery.cos_ref
+            intermediates = [
+                obj
+                for obj in all_generated
+                if (obj.bucket, obj.key) != (final_ref.bucket, final_ref.key)
+            ]
+            return final_ref, intermediates
+
+        # Delivery node is non-COS or not a direct single-file video.
+        # If any earlier completed COS direct-video candidate exists in the same delivery stage,
+        # preserve it rather than deleting it before the user can inspect/recover it.
+        preserved_candidates: list[CosObjectRef] = []
+        preserved_idents: set[tuple[str, str]] = set()
+        for cand in delivery_candidates:
+            if cand.cos_ref is not None and cand.is_direct_video:
+                ident = (cand.cos_ref.bucket, cand.cos_ref.key)
+                if ident not in preserved_idents:
+                    preserved_idents.add(ident)
+                    preserved_candidates.append(cand.cos_ref)
+
+        if on_preserved_object is not None:
+            for cand_ref in preserved_candidates:
+                on_preserved_object(cand_ref)
+        if on_failed_generated_object is not None:
+            for generated in all_generated:
+                if (generated.bucket, generated.key) not in preserved_idents:
+                    on_failed_generated_object(generated)
+
+        preserved_hint = (
+            f"；已保留候选 COS 成品: {', '.join(ref.uri for ref in preserved_candidates)}"
+            if preserved_candidates
+            else ""
+        )
+        if delivery.storage_type != "COS":
+            raise MpsClientError(
+                f"MPS 编排最终交付节点 {delivery.node_type} 输出存储类型非 COS "
+                f"({delivery.storage_type})，无法通过 COS 下载 (TaskId={task_id}){preserved_hint}。"
+            )
+        raise MpsClientError(
+            f"MPS 编排最终交付节点 {delivery.node_type} 未返回可直接下载的 COS 单文件视频路径 "
+            f"(TaskId={task_id}, Path={delivery.out_path!r}){preserved_hint}；"
+            f"为避免误将原片当作已处理成品，已中止下载。"
+        )
 
     def run_cleaning_pipeline(
         self,
@@ -910,6 +980,8 @@ class TencentMpsClient:
         run_id: str | None = None,
         on_intermediate_object: Callable[[CosObjectRef], None] | None = None,
         on_task_submitted: Callable[[str, str], None] | None = None,
+        on_task_terminated: Callable[[str, str], None] | None = None,
+        on_preserved_object: Callable[[CosObjectRef], None] | None = None,
     ) -> ExecutionResult:
         """Execute SmartErase + Transcode vocal isolation, or a pre-configured MPS Schedule."""
         effective_run_id = run_id or uuid.uuid4().hex[:12]
@@ -927,12 +999,14 @@ class TencentMpsClient:
                 sched_task_id,
                 stage="schedule",
                 active_input_object=source_ref.cos_object,
+                on_task_terminated=on_task_terminated,
             )
             final_obj, intermediates = self._extract_schedule_outputs(
                 detail,
                 task_id=sched_task_id,
                 source_cos=source_ref.cos_object,
                 on_failed_generated_object=on_intermediate_object,
+                on_preserved_object=on_preserved_object,
             )
             if on_intermediate_object is not None:
                 for inter in intermediates:
@@ -957,6 +1031,7 @@ class TencentMpsClient:
             erase_task_id,
             stage="erase",
             active_input_object=source_ref.cos_object,
+            on_task_terminated=on_task_terminated,
         )
         erased_obj = self._extract_smart_erase_output(erase_detail, task_id=erase_task_id)
         if on_intermediate_object is not None:
@@ -981,6 +1056,7 @@ class TencentMpsClient:
             transcode_task_id,
             stage="transcode",
             active_input_object=erased_obj,
+            on_task_terminated=on_task_terminated,
         )
         final_obj = self._extract_transcode_output(transcode_detail, task_id=transcode_task_id)
 
